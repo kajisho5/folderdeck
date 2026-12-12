@@ -56,7 +56,11 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 }
 
 fn agent() -> ureq::Agent {
-    let tls = ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build();
+    // Windows の証明書ストアを使う（会社のプロキシなどが入れた証明書もそのまま信頼される）
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
     ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_global(Some(Duration::from_secs(600)))
@@ -98,9 +102,23 @@ pub fn app_dir() -> Result<PathBuf, String> {
 }
 
 /// ダウンロード・照合・展開・入れ替えまで。progress には 0.0〜1.0 を渡す。
-pub fn download_and_install(release: &Release, mut progress: impl FnMut(f32)) -> Result<(), String> {
+pub fn download_and_install(release: &Release, progress: impl FnMut(f32)) -> Result<(), String> {
     let dir = app_dir()?;
     let staging = dir.join(STAGING);
+    let r = download_and_install_inner(release, progress, &dir, &staging);
+    // うまくいってもいかなくても、作業用フォルダは残さない
+    let _ = std::fs::remove_dir_all(&staging);
+    r
+}
+
+fn download_and_install_inner(
+    release: &Release,
+    mut progress: impl FnMut(f32),
+    dir: &Path,
+    staging: &Path,
+) -> Result<(), String> {
+    let dir = dir.to_path_buf();
+    let staging = staging.to_path_buf();
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|e| not_writable(&dir, e))?;
 
@@ -135,7 +153,11 @@ pub fn download_and_install(release: &Release, mut progress: impl FnMut(f32)) ->
         file.write_all(&buf[..n]).map_err(|e| not_writable(&dir, e))?;
         got += n as u64;
         if let Some(t) = total {
-            progress((got as f32 / t as f32).min(1.0) * 0.9);
+            // 1% 進むごとに知らせる（細かく送りすぎない）
+            let pct = got * 100 / t.max(1);
+            if pct != (got - n as u64) * 100 / t.max(1) {
+                progress((got as f32 / t as f32).min(1.0) * 0.9);
+            }
         }
     }
     file.sync_all().map_err(|e| not_writable(&dir, e))?;
