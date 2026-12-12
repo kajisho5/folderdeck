@@ -7,4 +7,5 @@ pub mod pdf;
 pub mod pptx;
 pub mod scan;
 pub mod settings;
+pub mod update;
 pub mod video;

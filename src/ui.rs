@@ -13,6 +13,7 @@ use eframe::egui::{
 use folderdeck::job::{self, Analysis, Progress, Summary};
 use folderdeck::scan;
 use folderdeck::settings::*;
+use folderdeck::update;
 
 const INK: Color32 = Color32::from_rgb(0x1B, 0x1D, 0x21);
 const SUB: Color32 = Color32::from_rgb(0x3D, 0x43, 0x4A);
@@ -32,6 +33,17 @@ enum Msg {
     Analyzed(u64, Result<Analysis, String>),
     Progress { done: usize, total: usize, label: String },
     Finished(Result<Option<Summary>, String>),
+    UpdateFound(update::Release),
+    UpdateProgress(f32),
+    UpdateDone(Result<String, String>),
+}
+
+/// 自動アップデートの状態（画面のいちばん下に出す）
+enum UpdateState {
+    Idle,
+    Downloading { version: String, frac: f32 },
+    Installed { version: String },
+    Failed(String),
 }
 
 enum Phase {
@@ -56,7 +68,12 @@ pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     show_skipped: bool,
+    ctx_for_threads: egui::Context,
+    update: UpdateState,
+    last_update_check: Option<std::time::Instant>,
 }
+
+const UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> App {
@@ -73,7 +90,13 @@ impl App {
             tx,
             rx,
             show_skipped: false,
+            ctx_for_threads: cc.egui_ctx.clone(),
+            update: UpdateState::Idle,
+            last_update_check: None,
         };
+        if update::is_installed_package() {
+            update::cleanup_leftovers();
+        }
         // exe のアイコンにフォルダを落として起動したときは、そのフォルダを読み込む
         if let Some(arg) = std::env::args_os().nth(1) {
             app.open_folder(&cc.egui_ctx, PathBuf::from(arg));
@@ -158,6 +181,21 @@ impl App {
                         self.phase = Phase::Working { done, total, label };
                     }
                 }
+                Msg::UpdateFound(release) => {
+                    self.update = UpdateState::Downloading { version: release.version.clone(), frac: 0.0 };
+                    self.download_update(release);
+                }
+                Msg::UpdateProgress(f) => {
+                    if let UpdateState::Downloading { frac, .. } = &mut self.update {
+                        *frac = f;
+                    }
+                }
+                Msg::UpdateDone(r) => {
+                    self.update = match r {
+                        Ok(version) => UpdateState::Installed { version },
+                        Err(e) => UpdateState::Failed(e),
+                    };
+                }
                 Msg::Finished(r) => {
                     self.phase = match r {
                         Ok(Some(summary)) => Phase::Done(summary),
@@ -165,6 +203,70 @@ impl App {
                         Err(e) => Phase::Failed(e),
                     };
                 }
+            }
+        }
+    }
+
+    /// 起動時と6時間ごとに、新しいバージョンがあるか調べる（zip から入れた exe のときだけ）
+    fn maybe_check_update(&mut self, ctx: &egui::Context) {
+        if !update::is_installed_package() || !matches!(self.update, UpdateState::Idle) {
+            return;
+        }
+        if self.last_update_check.is_some_and(|t| t.elapsed() < UPDATE_INTERVAL) {
+            return;
+        }
+        self.last_update_check = Some(std::time::Instant::now());
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            // ネットにつながっていないなどで確認できないときは、何も出さない（次の確認でまた試す）
+            if let Ok(Some(release)) = update::check() {
+                let _ = tx.send(Msg::UpdateFound(release));
+                ctx2.request_repaint();
+            }
+        });
+        ctx.request_repaint_after(UPDATE_INTERVAL);
+    }
+
+    fn download_update(&mut self, release: update::Release) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx_for_threads.clone();
+        std::thread::spawn(move || {
+            let tx2 = tx.clone();
+            let ctx2 = ctx.clone();
+            let r = update::download_and_install(&release, |f| {
+                let _ = tx2.send(Msg::UpdateProgress(f));
+                ctx2.request_repaint();
+            });
+            let _ = tx.send(Msg::UpdateDone(r.map(|_| release.version.clone())));
+            ctx.request_repaint();
+        });
+    }
+
+    fn update_status(&mut self, ui: &mut egui::Ui) {
+        match &self.update {
+            UpdateState::Idle => {}
+            UpdateState::Downloading { version, frac } => {
+                ui.label(
+                    RichText::new(format!("新しいバージョン {version} をダウンロードしています（{:.0}%）", frac * 100.0))
+                        .size(12.0)
+                        .color(SUB),
+                );
+            }
+            UpdateState::Installed { version } => {
+                let version = version.clone();
+                ui.label(RichText::new(format!("バージョン {version} に更新しました。次に開いたときから使えます")).size(12.0).color(ACCENT));
+                let can_restart = !self.busy();
+                if ui.add_enabled(can_restart, egui::Button::new(RichText::new("今すぐ再起動").size(12.0)).small()).clicked() {
+                    match update::restart() {
+                        Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                        Err(e) => self.update = UpdateState::Failed(e),
+                    }
+                }
+            }
+            UpdateState::Failed(e) => {
+                ui.label(RichText::new(format!("更新できませんでした：{e}")).size(12.0).color(WARN));
+                ui.hyperlink_to(RichText::new("ダウンロードページ").size(12.0), update::RELEASES_PAGE);
             }
         }
     }
@@ -320,6 +422,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.receive();
+        self.maybe_check_update(&ctx);
 
         // フォルダのドラッグ＆ドロップ
         let (hovering, dropped) = ctx.input(|i| {
@@ -343,7 +446,12 @@ impl eframe::App for App {
 
             ui.with_layout(Layout::bottom_up(Align::Max), |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new("© 2026 SEVENTHWELL").size(11.0).color(FAINT));
+                ui.horizontal(|ui| {
+                    self.update_status(ui);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(format!("© 2026 SEVENTHWELL ・ バージョン {}", update::CURRENT)).size(11.0).color(FAINT));
+                    });
+                });
                 if let Some(e) = &self.settings_error {
                     ui.label(RichText::new(e).size(11.0).color(WARN));
                 }

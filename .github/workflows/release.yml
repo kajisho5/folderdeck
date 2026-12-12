@@ -101,6 +101,8 @@ jobs:
           echo "同梱の ffmpeg: $(cat vendor/ffmpeg-name.txt)（https://github.com/BtbN/FFmpeg-Builds の LGPL ビルド。ソースは https://ffmpeg.org/download.html）" > "$out/LICENSES/ffmpeg-SOURCE.txt"
           ls -la "$out"
           cd dist && 7z a -tzip "folderdeck-v$v-windows-x64.zip" "folderdeck-v$v" > /dev/null
+          sha256sum "folderdeck-v$v-windows-x64.zip" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
           ls -la
 
       - name: Smoke test (make a deck from a sample folder)
@@ -118,7 +120,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: folderdeck-windows-x64
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
 
       - name: Release
         if: github.ref == 'refs/heads/main' && steps.ver.outputs.released == 'false'
@@ -127,5 +131,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           v=${{ steps.ver.outputs.version }}
-          gh release create "v$v" "dist/folderdeck-v$v-windows-x64.zip" \
+          gh release create "v$v" "dist/folderdeck-v$v-windows-x64.zip" dist/SHA256SUMS.txt \
             --title "folderdeck バージョン $v" --notes-file packaging/release-notes.md --target "$GITHUB_SHA"

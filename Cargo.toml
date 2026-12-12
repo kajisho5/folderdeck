@@ -16,6 +16,8 @@ pdfium-render = { version = "0.9.7", default-features = false, features = ["pdfi
 rfd = "0.18"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls", "json"] }
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
