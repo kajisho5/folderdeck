@@ -72,10 +72,33 @@ fn is_noise(name: &str) -> bool {
         || lower == "ehthumbs.db"
 }
 
+/// 隠し属性・システム属性のもの（ドライブ直下の「$RECYCLE.BIN」「System Volume Information」など）
+#[cfg(windows)]
+fn is_hidden_or_system(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN: u32 = 0x2;
+    const SYSTEM: u32 = 0x4;
+    meta.file_attributes() & (HIDDEN | SYSTEM) != 0
+}
+
+#[cfg(not(windows))]
+fn is_hidden_or_system(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// 全角の英数字（「写真１０」の「１０」など）を半角にそろえる
+fn half_width(c: char) -> char {
+    match c {
+        '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        _ => c,
+    }
+}
+
 /// 「1, 2, 10」の順になる比べ方。数字の並びは数として、それ以外は大文字小文字を区別せずに比べる。
+/// 全角の数字・英字も半角と同じに扱う。
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
+    let mut ai = a.chars().map(half_width).peekable();
+    let mut bi = b.chars().map(half_width).peekable();
     loop {
         match (ai.peek().copied(), bi.peek().copied()) {
             (None, None) => return a.cmp(b),
@@ -155,6 +178,13 @@ fn walk(dir: &Path, trail: &[String], order: SortOrder, plan: &mut Plan) -> std:
                 continue;
             }
         };
+        if is_hidden_or_system(&meta) {
+            continue;
+        }
+        if meta.file_type().is_symlink() {
+            plan.skipped.push(Skipped { path: item.path(), reason: "リンク（ジャンクション・シンボリックリンク）の先は読みません".into() });
+            continue;
+        }
         let node = Node {
             path: item.path(),
             name,
@@ -211,6 +241,9 @@ mod tests {
         let mut v = vec!["10.jpg", "2.jpg", "1.jpg", "IMG_0010.jpg", "img_0009.jpg", "a01", "a1"];
         v.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(v, vec!["1.jpg", "2.jpg", "10.jpg", "a01", "a1", "img_0009.jpg", "IMG_0010.jpg"]);
+        let mut z = vec!["写真１０", "写真2", "写真１", "写真Ｂ", "写真a"];
+        z.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(z, vec!["写真１", "写真2", "写真１０", "写真a", "写真Ｂ"]);
     }
 
     #[test]

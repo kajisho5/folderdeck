@@ -12,6 +12,8 @@ pub struct PdfRenderer {
 /// pdfium の置き場所：exe と同じフォルダ。開発中は FOLDERDECK_PDFIUM_DIR でも指定できる。
 fn library_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    // 開発中だけ、環境変数で pdfium の場所を指定できる
+    #[cfg(debug_assertions)]
     if let Some(d) = std::env::var_os("FOLDERDECK_PDFIUM_DIR") {
         dirs.push(PathBuf::from(d));
     }
@@ -54,7 +56,7 @@ impl PdfRenderer {
             PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) => {
                 "パスワード付きのPDFは開けません".to_string()
             }
-            other => format!("PDFを開けませんでした（{other}）"),
+            _ => "PDFを開けませんでした（壊れているか、対応していない形式です）".to_string(),
         })
     }
 

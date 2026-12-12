@@ -34,6 +34,8 @@ enum Msg {
     Progress { done: usize, total: usize, label: String },
     Finished(Result<Option<Summary>, String>),
     UpdateFound(update::Release),
+    /// 確認できて、新しいバージョンは無かった
+    UpdateNone,
     UpdateProgress(f32),
     UpdateDone(Result<String, String>),
 }
@@ -68,6 +70,11 @@ pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     show_skipped: bool,
+    /// 保存先のファイル名（毎回の描画でディスクを見に行かないよう、読み込みと完成のときだけ決める）
+    save_name: Option<String>,
+    /// 今の作業を変えずに知らせたいこと（作業中にファイルを落とした、など）
+    notice: Option<String>,
+    build_thread: Option<std::thread::JoinHandle<()>>,
     ctx_for_threads: egui::Context,
     update: UpdateState,
     last_update_check: Option<std::time::Instant>,
@@ -77,6 +84,7 @@ const UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> App {
+        update::remember_exe();
         setup_style(&cc.egui_ctx);
         let (tx, rx) = channel();
         let mut app = App {
@@ -90,6 +98,9 @@ impl App {
             tx,
             rx,
             show_skipped: false,
+            save_name: None,
+            notice: None,
+            build_thread: None,
             ctx_for_threads: cc.egui_ctx.clone(),
             update: UpdateState::Idle,
             last_update_check: None,
@@ -110,9 +121,12 @@ impl App {
 
     fn open_folder(&mut self, ctx: &egui::Context, path: PathBuf) {
         if !path.is_dir() {
-            self.phase = Phase::Failed("フォルダを落としてください（ファイルは1つずつではなく、フォルダごと渡します）".into());
+            // 読み込み済みのフォルダや作業中の内容はそのままにして、知らせるだけにする
+            self.notice = Some("フォルダを落としてください（ファイルは1つずつではなく、フォルダごと渡します）".into());
             return;
         }
+        self.notice = None;
+        self.save_name = None;
         self.folder = Some(path);
         self.analyze(ctx);
     }
@@ -140,25 +154,29 @@ impl App {
         let total = analysis.slide_count(settings.title_and_sections);
         self.phase = Phase::Working { done: 0, total, label: String::new() };
         self.show_skipped = false;
+        self.notice = None;
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        self.build_thread = Some(std::thread::spawn(move || {
             let tx2 = tx.clone();
             let ctx2 = ctx.clone();
             let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            let mut last_label = String::new();
             let r = job::build(&analysis, &settings, &cancel, |Progress::Step { done, total, label }| {
-                // 画面の書き換えは 1秒に20回まで
-                if last.elapsed().as_millis() >= 50 || done == total {
+                // 画面の書き換えは 1秒に20回まで。ただし扱うファイルが変わったときは必ず知らせる
+                // （大きな動画の前で、前のファイル名のまま止まって見えないように）
+                if last.elapsed().as_millis() >= 50 || done == total || label != last_label {
                     last = std::time::Instant::now();
+                    last_label.clone_from(&label);
                     let _ = tx2.send(Msg::Progress { done, total, label });
                     ctx2.request_repaint();
                 }
             });
             let _ = tx.send(Msg::Finished(r));
             ctx.request_repaint();
-        });
+        }));
     }
 
     fn receive(&mut self) {
@@ -170,6 +188,7 @@ impl App {
                     }
                     match r {
                         Ok(a) => {
+                            self.save_name = Some(scan::display_name(&job::output_path(&a.plan.root)));
                             self.analysis = Some(a);
                             self.phase = Phase::Ready;
                         }
@@ -190,6 +209,11 @@ impl App {
                         *frac = f;
                     }
                 }
+                Msg::UpdateNone => {
+                    if let UpdateState::Failed(_) = self.update {
+                        self.update = UpdateState::Idle;
+                    }
+                }
                 Msg::UpdateDone(r) => {
                     self.update = match r {
                         Ok(version) => UpdateState::Installed { version },
@@ -197,6 +221,9 @@ impl App {
                     };
                 }
                 Msg::Finished(r) => {
+                    self.build_thread = None;
+                    // 次に作るときの保存先（同じ名前ができたので「(2)」になる）
+                    self.save_name = self.folder.as_ref().map(|f| scan::display_name(&job::output_path(f)));
                     self.phase = match r {
                         Ok(Some(summary)) => Phase::Done(summary),
                         Ok(None) => Phase::Cancelled,
@@ -221,9 +248,16 @@ impl App {
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             // ネットにつながっていないなどで確認できないときは、何も出さない（次の確認でまた試す）
-            if let Ok(Some(release)) = update::check() {
-                let _ = tx.send(Msg::UpdateFound(release));
-                ctx2.request_repaint();
+            match update::check() {
+                Ok(Some(release)) => {
+                    let _ = tx.send(Msg::UpdateFound(release));
+                    ctx2.request_repaint();
+                }
+                Ok(None) => {
+                    let _ = tx.send(Msg::UpdateNone);
+                    ctx2.request_repaint();
+                }
+                Err(_) => {}
             }
         });
         ctx.request_repaint_after(UPDATE_INTERVAL);
@@ -272,8 +306,22 @@ impl App {
         }
     }
 
+    /// 作っている途中なら止めて、作りかけのファイルが片付くまで待つ（窓を閉じたとき）
+    fn stop_build_and_wait(&mut self) {
+        if let Some(h) = self.build_thread.take() {
+            self.cancel.store(true, Ordering::Relaxed);
+            let _ = h.join();
+        }
+    }
+
     fn save_settings(&mut self) {
         self.settings_error = self.settings.save().err().map(|e| format!("設定を保存できませんでした（{e}）"));
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.stop_build_and_wait();
     }
 }
 
@@ -422,6 +470,9 @@ fn combo<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, label: &str, value: &
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.stop_build_and_wait();
+        }
         self.receive();
         self.maybe_check_update(&ctx);
 
@@ -595,6 +646,9 @@ impl App {
         if let Phase::Cancelled = &self.phase {
             ui.label(RichText::new("途中でやめました。ファイルは作っていません").size(12.5).color(SUB));
         }
+        if let Some(n) = &self.notice {
+            ui.label(RichText::new(n).size(12.5).color(WARN));
+        }
     }
 
     fn stats_row(&mut self, ui: &mut egui::Ui) {
@@ -647,7 +701,7 @@ impl App {
                 "quality",
                 "画質",
                 &mut s.quality,
-                &[(Quality::Original, "元の画質", "元の画質（HEICだけPNGに）"), (Quality::Light, "軽くする", "軽くする（JPG・長辺1920px）")],
+                &[(Quality::Original, "元の画質", "元の画質（HEIC・WebP・TIFF・PDFはPNGに）"), (Quality::Light, "軽くする", "軽くする（JPG・長辺1920px）")],
                 enabled,
             );
             combo(ui, "bg", "背景", &mut s.background, &[(Background::White, "白", "白"), (Background::Black, "黒", "黒")], enabled);
@@ -670,12 +724,14 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let count = self.analysis.as_ref().map(|a| a.slide_count(self.settings.title_and_sections));
+            // 表紙だけのパワポを作らないよう、中身が1枚も無いときは押せない
+            let has_content = self.analysis.as_ref().is_some_and(|a| a.content_count() > 0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = match count {
                     Some(n) => format!("パワポを作る（{n}枚）"),
                     None => "パワポを作る".to_string(),
                 };
-                let ready = count.is_some_and(|n| n > 0) && !self.busy();
+                let ready = has_content && !self.busy();
                 let text_color = if ready { Color32::WHITE } else { FAINT };
                 let button = egui::Button::new(RichText::new(label).family(bold()).size(15.0).color(text_color))
                     .fill(if ready { ACCENT } else { Color32::from_rgb(0xE4, 0xE7, 0xEA) })
@@ -685,17 +741,22 @@ impl App {
                     self.start_build(ctx);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let text = match &self.folder {
-                        Some(f) => format!("保存先：選んだフォルダと同じ場所に「{}」", scan::display_name(&job::output_path(f))),
+                    let text = match &self.save_name {
+                        Some(name) => format!("保存先：選んだフォルダと同じ場所に「{name}」"),
                         None => "保存先：選んだフォルダと同じ場所に「フォルダ名.pptx」".to_string(),
                     };
                     ui.add(egui::Label::new(RichText::new(text).size(12.0).color(SUB)).truncate());
                 });
             });
         });
-        if let Some(a) = &self.analysis {
-            if a.slide_count(self.settings.title_and_sections) == 0 && matches!(self.phase, Phase::Ready) {
+        if let Some(a) = &self.analysis
+            && matches!(self.phase, Phase::Ready)
+        {
+            if a.content_count() == 0 {
                 ui.label(RichText::new("このフォルダには貼れるもの（画像・動画・PDF）がありません").size(12.5).color(WARN));
+            }
+            if let Some(p) = &a.pdf_problem {
+                ui.label(RichText::new(format!("PDF は入れられません：{p}")).size(12.5).color(WARN));
             }
         }
     }

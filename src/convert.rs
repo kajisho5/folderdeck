@@ -37,6 +37,18 @@ impl Prepared {
     }
 }
 
+/// 読み込む画像の画素数の上限（これを超えると、小さなファイル1つでメモリを数GB使わされる）
+pub const MAX_PIXELS: u64 = 250_000_000;
+
+const UNREADABLE: &str = "画像として読めませんでした（壊れているか、途中までしか無いファイルです）";
+
+fn check_pixels(w: u32, h: u32) -> Result<(), String> {
+    if w as u64 * h as u64 > MAX_PIXELS {
+        return Err(format!("大きすぎる画像です（{w}×{h}）。2億5千万画素までの画像を入れられます"));
+    }
+    Ok(())
+}
+
 pub fn prepare(path: &Path, kind: MediaKind, quality: Quality, bg: Background) -> Result<Prepared, String> {
     match kind {
         MediaKind::Heic => {
@@ -48,7 +60,7 @@ pub fn prepare(path: &Path, kind: MediaKind, quality: Quality, bg: Background) -
         }
         MediaKind::Direct | MediaKind::Decode => {
             let bytes = std::fs::read(path).map_err(|e| format!("読めませんでした（{e}）"))?;
-            let format = image::guess_format(&bytes).map_err(|_| "画像として読めませんでした".to_string())?;
+            let format = image::guess_format(&bytes).map_err(|_| UNREADABLE.to_string())?;
             match quality {
                 Quality::Original => prepare_original(bytes, format),
                 Quality::Light => {
@@ -64,7 +76,7 @@ pub fn prepare(path: &Path, kind: MediaKind, quality: Quality, bg: Background) -
 fn prepare_original(mut bytes: Vec<u8>, format: ImageFormat) -> Result<Prepared, String> {
     let (width, height) = ImageReader::with_format(Cursor::new(&bytes), format)
         .into_dimensions()
-        .map_err(|e| format!("画像として読めませんでした（{e}）"))?;
+        .map_err(|_| UNREADABLE.to_string())?;
     match format {
         ImageFormat::Jpeg => {
             // 画素には手を付けず、向きの情報だけ「そのまま」に書き換えて、向きはパワポ側で起こす。
@@ -76,7 +88,7 @@ fn prepare_original(mut bytes: Vec<u8>, format: ImageFormat) -> Result<Prepared,
             let orientation = {
                 let mut dec = ImageReader::with_format(Cursor::new(&bytes), format)
                     .into_decoder()
-                    .map_err(|e| format!("画像として読めませんでした（{e}）"))?;
+                    .map_err(|_| UNREADABLE.to_string())?;
                 dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms)
             };
             if orientation == image::metadata::Orientation::NoTransforms {
@@ -103,26 +115,31 @@ fn prepare_original(mut bytes: Vec<u8>, format: ImageFormat) -> Result<Prepared,
 fn decode_oriented(bytes: &[u8], format: ImageFormat) -> Result<(DynamicImage, Option<Vec<u8>>), String> {
     let mut dec = ImageReader::with_format(Cursor::new(bytes), format)
         .into_decoder()
-        .map_err(|e| format!("画像として読めませんでした（{e}）"))?;
+        .map_err(|_| UNREADABLE.to_string())?;
+    let (w, h) = dec.dimensions();
+    check_pixels(w, h)?;
     let icc = dec.icc_profile().ok().flatten();
     let orientation = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = DynamicImage::from_decoder(dec).map_err(|e| format!("画像として読めませんでした（{e}）"))?;
+    let mut img = DynamicImage::from_decoder(dec).map_err(|_| UNREADABLE.to_string())?;
     img.apply_orientation(orientation);
     Ok((img, icc))
 }
 
 fn decode_heic(path: &Path) -> Result<(DynamicImage, Option<Vec<u8>>), String> {
     use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
+    const HEIC_UNREADABLE: &str = "HEICを読めませんでした（壊れているか、対応していない形式です）";
     let lib = LibHeif::new();
-    let path_str = path.to_str().ok_or("ファイル名を扱えませんでした")?;
-    let ctx = HeifContext::read_from_file(path_str).map_err(|e| format!("HEICを読めませんでした（{e}）"))?;
-    let handle = ctx.primary_image_handle().map_err(|e| format!("HEICを読めませんでした（{e}）"))?;
+    // ファイルは Rust 側で読む（長いパスや変わった文字のファイル名でも読めるように）
+    let bytes = std::fs::read(path).map_err(|e| format!("読めませんでした（{e}）"))?;
+    let ctx = HeifContext::read_from_bytes(&bytes).map_err(|_| HEIC_UNREADABLE.to_string())?;
+    let handle = ctx.primary_image_handle().map_err(|_| HEIC_UNREADABLE.to_string())?;
+    check_pixels(handle.width(), handle.height())?;
     let alpha = handle.has_alpha_channel();
     let chroma = if alpha { RgbChroma::Rgba } else { RgbChroma::Rgb };
     // decode は回転・反転・切り抜きの指定も反映して返す
     let img = lib
         .decode(&handle, ColorSpace::Rgb(chroma), None)
-        .map_err(|e| format!("HEICを読めませんでした（{e}）"))?;
+        .map_err(|_| HEIC_UNREADABLE.to_string())?;
     let icc = handle.color_profile_raw().map(|p| p.data);
     let planes = img.planes();
     let plane = planes.interleaved.ok_or("HEICの画素を取り出せませんでした")?;
@@ -141,10 +158,18 @@ fn decode_heic(path: &Path) -> Result<(DynamicImage, Option<Vec<u8>>), String> {
     Ok((dynimg, icc))
 }
 
+/// 色の情報（ICC）が、書き出す画像の色の種類と合っているか。
+/// 合わないもの（CMYK の JPG を RGB にしたときの CMYK 用など）を付けると色が狂うので付けない。
+fn icc_fits(icc: &[u8], gray: bool) -> bool {
+    let want: &[u8; 4] = if gray { b"GRAY" } else { b"RGB " };
+    icc.get(16..20) == Some(&want[..])
+}
+
 pub fn encode_png(img: &DynamicImage, icc: Option<Vec<u8>>) -> Result<Prepared, String> {
     let mut out = Vec::new();
     let mut enc = PngEncoder::new(&mut out);
-    if let Some(icc) = icc {
+    let gray = matches!(img.color(), image::ColorType::L8 | image::ColorType::La8);
+    if let Some(icc) = icc.filter(|i| icc_fits(i, gray)) {
         // 色の情報（iPhone の Display P3 など）を残す。付けられない場合でも画像自体は作れる
         let _ = enc.set_icc_profile(icc);
     }
@@ -207,7 +232,7 @@ pub fn flatten(img: &DynamicImage, bg: Background) -> RgbImage {
 pub fn encode_jpeg(rgb: &RgbImage, icc: Option<Vec<u8>>) -> Result<Prepared, String> {
     let mut out = Vec::new();
     let mut enc = JpegEncoder::new_with_quality(&mut out, LIGHT_JPEG_QUALITY);
-    if let Some(icc) = icc {
+    if let Some(icc) = icc.filter(|i| icc_fits(i, false)) {
         let _ = enc.set_icc_profile(icc);
     }
     enc.write_image(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
@@ -335,6 +360,29 @@ mod tests {
             assert_eq!((p.width, p.height, p.exif_orientation), (4, 2, 8));
             assert_eq!(p.display_size(), (2, 4));
         }
+    }
+
+    #[test]
+    fn icc_only_when_color_type_matches() {
+        let mut rgb = vec![0u8; 128];
+        rgb[16..20].copy_from_slice(b"RGB ");
+        let mut cmyk = vec![0u8; 128];
+        cmyk[16..20].copy_from_slice(b"CMYK");
+        assert!(icc_fits(&rgb, false));
+        assert!(!icc_fits(&cmyk, false));
+        assert!(!icc_fits(&rgb, true));
+        assert!(!icc_fits(&[0u8; 8], false));
+        // CMYK 用の色の情報は、RGB の JPG に付けない
+        let p = encode_jpeg(&RgbImage::new(4, 4), Some(cmyk)).unwrap();
+        assert!(!p.bytes.windows(4).any(|w| w == b"CMYK"));
+        let p = encode_jpeg(&RgbImage::new(4, 4), Some(rgb)).unwrap();
+        assert!(p.bytes.windows(4).any(|w| w == b"RGB "));
+    }
+
+    #[test]
+    fn huge_images_are_refused_before_decoding() {
+        assert!(check_pixels(20_000, 12_500).is_ok());
+        assert!(check_pixels(20_000, 20_000).is_err());
     }
 
     #[test]

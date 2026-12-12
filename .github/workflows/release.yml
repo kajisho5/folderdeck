@@ -7,14 +7,17 @@ on:
   push:
   workflow_dispatch:
 
+# 書き込みの権限は、最後のリリースを作るジョブだけに渡す
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Install libheif
         run: sudo apt-get update && sudo apt-get install -y libheif-dev
@@ -24,12 +27,17 @@ jobs:
   windows:
     needs: test
     runs-on: windows-2025
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      released: ${{ steps.ver.outputs.released }}
     env:
       VCPKG_ROOT: C:\vcpkg
       VCPKGRS_TRIPLET: x64-windows-static-md
       PDFIUM_TAG: chromium/8076
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Version
@@ -46,11 +54,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+      - name: vcpkg revision
+        id: vcpkg
+        shell: bash
+        run: echo "rev=$(git -C C:/vcpkg rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # vcpkg が新しくなったら作り直す（古い libheif・libde265 を使い続けないように）
       - name: Cache vcpkg packages
         uses: actions/cache@v4
         with:
           path: C:\vcpkg\archives
-          key: vcpkg-libheif-${{ hashFiles('.github/vcpkg-libheif.txt') }}
+          key: vcpkg-libheif-${{ steps.vcpkg.outputs.rev }}-${{ hashFiles('.github/vcpkg-libheif.txt') }}
 
       - name: Install libheif (HEVC decoding only, no encoders)
         shell: pwsh
@@ -147,12 +161,28 @@ jobs:
             dist/*.zip
             dist/SHA256SUMS.txt
 
+  # ビルドとは別のジョブにして、依存部品のビルド処理などから書き込みの権限が見えないようにする
+  release:
+    needs: windows
+    if: github.ref == 'refs/heads/main' && needs.windows.outputs.released == 'false'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: folderdeck-windows-x64
+          path: dist
       - name: Release
-        if: github.ref == 'refs/heads/main' && steps.ver.outputs.released == 'false'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.windows.outputs.version }}
         run: |
-          v=${{ steps.ver.outputs.version }}
-          gh release create "v$v" "dist/folderdeck-v$v-windows-x64.zip" dist/SHA256SUMS.txt \
+          v="$VERSION"
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          gh release create -R "$GITHUB_REPOSITORY" "v$v" "dist/folderdeck-v$v-windows-x64.zip" dist/SHA256SUMS.txt \
             --title "folderdeck バージョン $v" --notes-file packaging/release-notes.md --target "$GITHUB_SHA"
