@@ -14,7 +14,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: Install libheif
         run: sudo apt-get update && sudo apt-get install -y libheif-dev
@@ -29,7 +29,7 @@ jobs:
       VCPKGRS_TRIPLET: x64-windows-static-md
       PDFIUM_TAG: chromium/8076
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Version
@@ -72,6 +72,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          trap 'echo "::error::fetch failed at: $BASH_COMMAND"' ERR
           mkdir -p vendor/pdfium vendor/ffmpeg
           gh release download "$PDFIUM_TAG" -R bblanchon/pdfium-binaries -p "pdfium-win-x64.tgz" -D vendor
           tar -xzf vendor/pdfium-win-x64.tgz -C vendor/pdfium
@@ -80,11 +81,12 @@ jobs:
           echo "ffmpeg: $name"
           echo "$name" > vendor/ffmpeg-name.txt
           gh release download latest -R BtbN/FFmpeg-Builds -p "$name" -D vendor
-          unzip -q "vendor/$name" -d vendor/ffmpeg
+          7z x -y -o"vendor/ffmpeg" "vendor/$name" > /dev/null
 
       - name: Package
         shell: bash
         run: |
+          trap 'echo "::error::package failed at: $BASH_COMMAND"' ERR
           v=${{ steps.ver.outputs.version }}
           out=dist/folderdeck-v$v
           mkdir -p "$out/LICENSES"
@@ -104,6 +106,7 @@ jobs:
       - name: Smoke test (make a deck from a sample folder)
         shell: bash
         run: |
+          trap 'echo "::error::smoke test failed at: $BASH_COMMAND"' ERR
           v=${{ steps.ver.outputs.version }}
           cargo build --release --locked --example make
           cp target/release/examples/make.exe "dist/folderdeck-v$v/"
