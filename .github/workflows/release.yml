@@ -116,7 +116,7 @@ jobs:
           cp target/release/examples/make.exe "dist/folderdeck-v$v/"
           if ! "dist/folderdeck-v$v/make.exe" tests/sample > smoke.log 2>&1; then
             cat smoke.log
-            echo "::error::make.exe failed: $(tail -5 smoke.log | tr '\n' ' ')"
+            echo "::error::make.exe failed:%0A$(tail -15 smoke.log | tr -d '\r' | sed ':a;N;$!ba;s/\n/%0A/g')"
             exit 1
           fi
           cat smoke.log
@@ -124,7 +124,7 @@ jobs:
           python -m pip install -q python-pptx
           if ! python tests/check_sample.py tests/sample.pptx > check.log 2>&1; then
             cat check.log
-            echo "::error::check failed: $(tail -5 check.log | tr '\n' ' ')"
+            echo "::error::check failed:%0A$(cat smoke.log check.log | tail -30 | tr -d '\r' | sed ':a;N;$!ba;s/\n/%0A/g')"
             exit 1
           fi
           cat check.log
