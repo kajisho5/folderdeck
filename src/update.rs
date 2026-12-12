@@ -94,11 +94,21 @@ pub fn check() -> Result<Option<Release>, String> {
     }
 }
 
+/// 起動したときの exe の場所。更新で今の exe を「〜.old」に名前を変えたあとも、元の場所を指すように最初に覚えておく。
+static EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// 起動直後に呼んでおく
+pub fn remember_exe() {
+    EXE.get_or_init(|| std::env::current_exe().ok());
+}
+
+fn exe_path() -> Result<PathBuf, String> {
+    remember_exe();
+    EXE.get().cloned().flatten().ok_or_else(|| "アプリの場所が分かりません".to_string())
+}
+
 pub fn app_dir() -> Result<PathBuf, String> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(Path::to_path_buf))
-        .ok_or_else(|| "アプリの場所が分かりません".to_string())
+    exe_path()?.parent().map(Path::to_path_buf).ok_or_else(|| "アプリの場所が分かりません".to_string())
 }
 
 /// ダウンロード・照合・展開・入れ替えまで。progress には 0.0〜1.0 を渡す。
@@ -170,6 +180,14 @@ fn download_and_install_inner(
 
     let unpacked = staging.join("new");
     extract_package(&zip_path, &unpacked)?;
+    // 利用者が exe の名前を変えて使っているときは、その名前の exe を入れ替える
+    // （そうしないと古い exe が残り、起動するたびに更新をやり直してしまう）
+    if let Some(current) = exe_path()?.file_name()
+        && current != exe_name()
+    {
+        std::fs::rename(unpacked.join(exe_name()), unpacked.join(current))
+            .map_err(|e| format!("更新ファイルを用意できませんでした（{e}）"))?;
+    }
     progress(0.95);
     install_from(&unpacked, &dir)?;
     let _ = std::fs::remove_dir_all(&staging);
@@ -338,7 +356,10 @@ fn cleanup_in(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir.join(STAGING));
     let mut targets = read_old_list(dir);
     let legacy = LEGACY_FILES.iter().map(PathBuf::from);
-    let licenses = std::fs::read_dir(dir.join("LICENSES"))
+    // LICENSES がリンクになっているときは、リンク先のファイルに触らないよう読まない
+    let licenses_dir = dir.join("LICENSES");
+    let is_link = std::fs::symlink_metadata(&licenses_dir).map(|m| m.file_type().is_symlink()).unwrap_or(true);
+    let licenses = (if is_link { Err(std::io::Error::other("link")) } else { std::fs::read_dir(&licenses_dir) })
         .into_iter()
         .flatten()
         .flatten()
@@ -370,7 +391,7 @@ pub fn is_installed_package() -> bool {
 
 /// 新しい exe を起動する（この後、今の窓は閉じる）
 pub fn restart() -> Result<(), String> {
-    let exe = app_dir()?.join(exe_name());
+    let exe = exe_path()?;
     std::process::Command::new(exe).spawn().map(|_| ()).map_err(|e| format!("再起動できませんでした（{e}）"))
 }
 

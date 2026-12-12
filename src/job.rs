@@ -32,6 +32,11 @@ impl Analysis {
             })
             .sum()
     }
+
+    /// 表紙・区切りを除いた、中身のスライドの枚数（0 ならパワポを作らない）
+    pub fn content_count(&self) -> usize {
+        self.slide_count(false)
+    }
 }
 
 pub fn analyze(root: &Path, settings: &Settings) -> Result<Analysis, String> {
@@ -93,8 +98,8 @@ pub struct Summary {
 /// 保存先：選んだフォルダと同じ場所に「フォルダ名.pptx」。同名があれば「(2)」「(3)」…
 pub fn output_path(root: &Path) -> PathBuf {
     let name = scan::display_name(root);
-    let name = name.trim_end_matches(['\\', '/', ':']);
-    let name = if name.is_empty() { "folderdeck" } else { name };
+    // ドライブ直下（D:\）や共有の直下（\\server\share）は、最後の名前の部分だけを使う
+    let name = name.rsplit(['\\', '/', ':']).find(|p| !p.is_empty()).unwrap_or("folderdeck");
     let dir = root.parent().map(Path::to_path_buf).unwrap_or_else(|| root.to_path_buf());
     let first = dir.join(format!("{name}.pptx"));
     if !first.exists() {
@@ -115,15 +120,19 @@ pub fn build(
     let output = output_path(&analysis.plan.root);
     let tmp_dir = std::env::temp_dir().join(format!("folderdeck-{}", std::process::id()));
     std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("作業用フォルダを作れませんでした（{e}）"))?;
+    // 2つ同時に開いて同じフォルダを作っても、作りかけのファイルがぶつからないようにする
     let partial = output.with_file_name(format!(
-        ".{}.folderdeck-tmp",
-        output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        ".{}.{}.folderdeck-tmp",
+        output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        std::process::id()
     ));
     let result = build_inner(analysis, settings, cancel, &mut progress, &partial, &tmp_dir);
     let _ = std::fs::remove_dir_all(&tmp_dir);
     match result {
         Ok(Some((slides, skipped, notes))) => {
-            std::fs::rename(&partial, &output).map_err(|e| {
+            // 作っている間に同じ名前のファイルができていたら、上書きせずに次の名前にする
+            let output = if output.exists() { output_path(&analysis.plan.root) } else { output };
+            finish_rename(&partial, &output).map_err(|e| {
                 let _ = std::fs::remove_file(&partial);
                 format!("保存できませんでした（{e}）")
             })?;
@@ -141,6 +150,19 @@ pub fn build(
     }
 }
 
+/// ウイルス対策ソフトなどが閉じた直後のファイルを一時的に開いていることがあるので、少し待ってやり直す
+fn finish_rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for _ in 0..5 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+    Err(last.expect("1回は試している"))
+}
+
 type Built = (usize, Vec<Skipped>, Vec<String>);
 
 fn build_inner(
@@ -151,7 +173,7 @@ fn build_inner(
     partial: &Path,
     tmp_dir: &Path,
 ) -> Result<Option<Built>, String> {
-    let io = |e: std::io::Error| format!("書き込めませんでした（{e}）");
+    let io = |e: std::io::Error| format!("パワポを書き込めませんでした（{e}）。保存先のフォルダに書き込めるか、空き容量があるか確かめてください");
     let mut w = PptxWriter::create(partial, s.aspect, s.fit, s.background).map_err(io)?;
     let total = analysis.slide_count(s.title_and_sections);
     let mut skipped = analysis.plan.skipped.clone();
@@ -202,7 +224,8 @@ fn build_inner(
                                 return Err(String::new());
                             }
                             let prepared = match s.quality {
-                                Quality::Original => convert::encode_png(&img, None)?,
+                                // PDF のページは透明な部分が無いので、RGB にして軽くする
+                                Quality::Original => convert::encode_png(&image::DynamicImage::ImageRgb8(img.to_rgb8()), None)?,
                                 Quality::Light => convert::encode_light(img, None, s.background)?,
                             };
                             if let Some(sec) = pending_section.take() {
@@ -236,10 +259,20 @@ fn build_inner(
                         }
                     }
                     MediaKind::Video => {
-                        let poster = match crate::video::poster_png(path, tmp_dir) {
-                            Ok(png) => prepared_from_png(png),
+                        // 読めない動画（オフラインの OneDrive など）は、作り始める前に飛ばす
+                        if let Err(e) = std::fs::File::open(path) {
+                            skipped.push(Skipped { path: path.clone(), reason: format!("動画を開けませんでした（{e}）") });
+                            done += 1;
+                            progress(Progress::Step { done, total, label: relative_label(&analysis.plan.root, path) });
+                            continue;
+                        }
+                        let poster = match crate::video::poster_png(path, tmp_dir, cancel) {
+                            Ok(png) => poster_from_png(&png),
                             Err(reason) => Err(reason),
                         };
+                        if cancel.load(Ordering::Relaxed) {
+                            return Ok(None);
+                        }
                         let poster = match poster {
                             Ok(p) => p,
                             Err(reason) => {
@@ -251,7 +284,11 @@ fn build_inner(
                             w.add_section_slide(&sec);
                             done += 1;
                         }
-                        w.add_video_slide(path, &poster, &name).map_err(io)?;
+                        match w.add_video_slide(path, &poster, &name, &|| cancel.load(Ordering::Relaxed)) {
+                            Ok(()) => {}
+                            Err(_) if cancel.load(Ordering::Relaxed) => return Ok(None),
+                            Err(e) => return Err(io(e)),
+                        }
                         done += 1;
                     }
                     _ => match convert::prepare(path, *kind, s.quality, s.background) {
@@ -278,18 +315,19 @@ fn build_inner(
         progress(Progress::Step { done, total, label: String::new() });
     }
     let slides = w.slide_count();
-    if slides == 0 {
-        return Err("貼れるものが1つもありませんでした".into());
+    if w.content_count() == 0 {
+        return Err("貼れるもの（画像・動画・PDF）が1つも読めませんでした".into());
     }
     w.finish(&scan::display_name(&analysis.plan.root)).map_err(io)?;
     Ok(Some((slides, skipped, notes)))
 }
 
-fn prepared_from_png(png: Vec<u8>) -> Result<Prepared, String> {
-    let (w, h) = image::ImageReader::with_format(std::io::Cursor::new(&png), image::ImageFormat::Png)
-        .into_dimensions()
-        .map_err(|e| format!("表紙のコマを読めませんでした（{e}）"))?;
-    Ok(Prepared { bytes: png, ext: "png", width: w, height: h, exif_orientation: 1 })
+/// 動画の表紙は、元の画質の設定でも長辺1920pxの JPG にする（4K・HDR の動画で表紙だけが数十MBにならないように）
+fn poster_from_png(png: &[u8]) -> Result<Prepared, String> {
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .map_err(|_| "表紙のコマを読めませんでした".to_string())?;
+    let img = convert::shrink_to(img, LIGHT_LONG_EDGE);
+    convert::encode_jpeg(&img.to_rgb8(), None)
 }
 
 fn plain_poster(s: &Settings) -> Result<Prepared, String> {
@@ -304,4 +342,37 @@ pub fn relative_label(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .map(|p| p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join(" › "))
         .unwrap_or_else(|_| scan::display_name(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_title_only_deck_when_nothing_can_be_pasted() {
+        let dir = std::env::temp_dir().join(format!("fd-job-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("資料");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("メモ.txt"), b"x").unwrap();
+        // 拡張子は画像でも中身が壊れているもの
+        std::fs::write(root.join("壊れ.jpg"), b"not a jpeg").unwrap();
+        let s = Settings::default();
+        let a = analyze(&root, &s).unwrap();
+        assert_eq!(a.slide_count(true), 2); // 表紙 + 壊れ.jpg
+        assert_eq!(a.content_count(), 1);
+        let cancel = AtomicBool::new(false);
+        let e = build(&a, &s, &cancel, |_| {}).unwrap_err();
+        assert!(e.contains("1つも読めません"), "{e}");
+        // 作りかけのファイルも、パワポも残らない
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("資料")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn output_name_for_roots() {
+        let p = output_path(Path::new("/tmp/fd-なし-フォルダ"));
+        assert_eq!(scan::display_name(&p), "fd-なし-フォルダ.pptx");
+    }
 }

@@ -36,6 +36,7 @@ pub fn esc(s: &str) -> String {
             '\'' => o.push_str("&apos;"),
             // XML に入れられない制御文字は落とす
             c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            '\u{FFFE}' | '\u{FFFF}' => {}
             c => o.push(c),
         }
     }
@@ -49,6 +50,8 @@ pub struct PptxWriter {
     fit: Fit,
     bg: Background,
     slides: Vec<(String, String)>,
+    /// 表紙・区切りを除いた、画像・動画のスライドの枚数
+    content: usize,
     media_count: usize,
     /// 拡張子 → Content-Type
     defaults: BTreeMap<&'static str, &'static str>,
@@ -181,6 +184,7 @@ impl PptxWriter {
             fit,
             bg,
             slides: Vec::new(),
+            content: 0,
             media_count: 0,
             defaults,
         })
@@ -188,6 +192,10 @@ impl PptxWriter {
 
     pub fn slide_count(&self) -> usize {
         self.slides.len()
+    }
+
+    pub fn content_count(&self) -> usize {
+        self.content
     }
 
     fn opts(compress: bool, large: bool) -> SimpleFileOptions {
@@ -252,18 +260,31 @@ impl PptxWriter {
             x = xfrm(&p, img.exif_orientation)
         );
         self.push_slide(body, vec![("rId2".into(), REL_IMAGE.into(), format!("../media/{media}"))], LAYOUT_BLANK, "");
+        self.content += 1;
         Ok(())
     }
 
     /// 動画は中身をそのまま入れる。表紙の絵が無い場合は背景色1色の表紙にする。
-    pub fn add_video_slide(&mut self, video: &Path, poster: &Prepared, name: &str) -> std::io::Result<()> {
+    /// stop が true を返したら途中でやめる（大きな動画のコピー中でも「やめる」が効くように）。
+    pub fn add_video_slide(&mut self, video: &Path, poster: &Prepared, name: &str, stop: &dyn Fn() -> bool) -> std::io::Result<()> {
         let (ext, ctype) = crate::video::content_type(video);
+        // 開けないときは、パワポに何も書き始める前に失敗させる
+        let mut f = File::open(video)?;
+        let size = f.metadata()?.len();
         self.media_count += 1;
         let vname = format!("media{}.{ext}", self.media_count);
-        let size = std::fs::metadata(video)?.len();
         self.zip.start_file(format!("ppt/media/{vname}"), Self::opts(false, size >= 0xFFFF_0000))?;
-        let mut f = std::io::BufReader::with_capacity(1 << 20, File::open(video)?);
-        std::io::copy(&mut f, &mut self.zip)?;
+        let mut buf = vec![0u8; 4 << 20];
+        loop {
+            if stop() {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "やめました"));
+            }
+            let n = std::io::Read::read(&mut f, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            self.zip.write_all(&buf[..n])?;
+        }
         self.defaults.insert(ext, ctype);
         let poster_name = self.put_media(poster.ext, &poster.bytes)?;
 
@@ -285,6 +306,7 @@ impl PptxWriter {
             LAYOUT_BLANK,
             timing,
         );
+        self.content += 1;
         Ok(())
     }
 
@@ -507,7 +529,26 @@ mod tests {
     }
 
     #[test]
+    fn video_copy_can_be_stopped() {
+        let dir = std::env::temp_dir().join(format!("fd-vid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("v.mp4");
+        std::fs::write(&video, vec![0u8; 10 << 20]).unwrap();
+        let poster = crate::convert::encode_jpeg(&image::RgbImage::new(16, 9), None).unwrap();
+        let mut w = PptxWriter::create(&dir.join("o.pptx"), Aspect::Wide, Fit::Contain, Background::White).unwrap();
+        let e = w.add_video_slide(&video, &poster, "v", &|| true).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(w.content_count(), 0);
+        // 開けない動画は、パワポに何も書き始めずに失敗する
+        let before = w.media_count;
+        assert!(w.add_video_slide(&dir.join("無い.mp4"), &poster, "x", &|| false).is_err());
+        assert_eq!(w.media_count, before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn escapes_text() {
-        assert_eq!(esc("A&B <c> \"d\" 'e'\u{1}"), "A&amp;B &lt;c&gt; &quot;d&quot; &apos;e&apos;");
+        assert_eq!(esc("A&B <c> \"d\" 'e'\u{1}\u{FFFE}"), "A&amp;B &lt;c&gt; &quot;d&quot; &apos;e&apos;");
     }
 }
