@@ -107,15 +107,27 @@ jobs:
 
       - name: Smoke test (make a deck from a sample folder)
         shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
         run: |
-          trap 'echo "::error::smoke test failed at: $BASH_COMMAND"' ERR
           v=${{ steps.ver.outputs.version }}
           cargo build --release --locked --example make
           cp target/release/examples/make.exe "dist/folderdeck-v$v/"
-          "dist/folderdeck-v$v/make.exe" tests/sample
+          if ! "dist/folderdeck-v$v/make.exe" tests/sample > smoke.log 2>&1; then
+            cat smoke.log
+            echo "::error::make.exe failed: $(tail -5 smoke.log | tr '\n' ' ')"
+            exit 1
+          fi
+          cat smoke.log
           rm "dist/folderdeck-v$v/make.exe"
           python -m pip install -q python-pptx
-          python tests/check_sample.py tests/sample.pptx
+          if ! python tests/check_sample.py tests/sample.pptx > check.log 2>&1; then
+            cat check.log
+            echo "::error::check failed: $(tail -5 check.log | tr '\n' ' ')"
+            exit 1
+          fi
+          cat check.log
 
       - uses: actions/upload-artifact@v4
         with:
