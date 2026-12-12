@@ -193,7 +193,10 @@ fn build_inner(
                             Quality::Original => PDF_ORIGINAL_LONG_EDGE,
                             Quality::Light => LIGHT_LONG_EDGE,
                         };
-                        let before = w.slide_count();
+                        // 入ったページ数（区切りスライドは数えない）
+                        let mut made = 0usize;
+                        // パワポへの書き込みの失敗は、そのPDFだけの問題ではないので全体を止める
+                        let mut write_err: Option<String> = None;
                         let r = renderer.render_pages(path, long, |i, img| {
                             if cancel.load(Ordering::Relaxed) {
                                 return Err(String::new());
@@ -206,7 +209,12 @@ fn build_inner(
                                 w.add_section_slide(&sec);
                                 done += 1;
                             }
-                            w.add_picture_slide(&prepared, &format!("{name} {}ページ", i + 1)).map_err(io)?;
+                            if let Err(e) = w.add_picture_slide(&prepared, &format!("{name} {}ページ", i + 1)) {
+                                let msg = io(e);
+                                write_err = Some(msg.clone());
+                                return Err(msg);
+                            }
+                            made += 1;
                             done += 1;
                             progress(Progress::Step { done, total, label: format!("{name}（{}/{pages}ページ）", i + 1) });
                             Ok(())
@@ -214,8 +222,10 @@ fn build_inner(
                         if cancel.load(Ordering::Relaxed) {
                             return Ok(None);
                         }
+                        if let Some(e) = write_err {
+                            return Err(e);
+                        }
                         if let Err(reason) = r {
-                            let made = w.slide_count() - before;
                             if made == 0 {
                                 skipped.push(Skipped { path: path.clone(), reason });
                             } else {

@@ -209,7 +209,8 @@ impl App {
 
     /// 起動時と6時間ごとに、新しいバージョンがあるか調べる（zip から入れた exe のときだけ）
     fn maybe_check_update(&mut self, ctx: &egui::Context) {
-        if !update::is_installed_package() || !matches!(self.update, UpdateState::Idle) {
+        // 失敗したあとも、次の確認の時刻になったらまた試す
+        if !update::is_installed_package() || !matches!(self.update, UpdateState::Idle | UpdateState::Failed(_)) {
             return;
         }
         if self.last_update_check.is_some_and(|t| t.elapsed() < UPDATE_INTERVAL) {

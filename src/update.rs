@@ -284,20 +284,82 @@ pub fn install_from(new_dir: &Path, app_dir: &Path) -> Result<(), String> {
         }
         return Err(format!("入れ替えに失敗したので元に戻しました（{e}）"));
     }
+    // 自分で作った「〜.old」だけを、次の起動時に片付けられるよう記録しておく
+    let mut list = read_old_list(app_dir);
+    for (target, had) in &done {
+        if let (true, Ok(rel)) = (*had, target.strip_prefix(app_dir))
+            && !list.iter().any(|r| r == rel)
+        {
+            list.push(rel.to_path_buf());
+        }
+    }
+    let _ = write_old_list(app_dir, &list);
     Ok(())
+}
+
+/// 片付ける「〜.old」の記録（アプリのフォルダからの相対パスを1行ずつ）
+const OLD_LIST: &str = ".folderdeck-old.txt";
+
+/// 記録を始める前（バージョン 0.1.1 まで）の更新で「〜.old」になりうるファイル
+const LEGACY_FILES: &[&str] = &["folderdeck.exe", "pdfium.dll", "ffmpeg.exe", "はじめにお読みください.txt"];
+
+fn read_old_list(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_to_string(dir.join(OLD_LIST))
+        .unwrap_or_default()
+        .lines()
+        .map(PathBuf::from)
+        // アプリのフォルダの外を指す行は使わない
+        .filter(|p| !p.as_os_str().is_empty() && p.components().all(|c| matches!(c, std::path::Component::Normal(_))))
+        .collect()
+}
+
+fn write_old_list(dir: &Path, list: &[PathBuf]) -> std::io::Result<()> {
+    let path = dir.join(OLD_LIST);
+    if list.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let text: String = list.iter().map(|p| format!("{}\n", p.to_string_lossy())).collect();
+    std::fs::write(path, text)
 }
 
 /// 前回の更新で残った「〜.old」と作業フォルダを片付ける（起動時）
 pub fn cleanup_leftovers() {
-    let Ok(dir) = app_dir() else { return };
+    if let Ok(dir) = app_dir() {
+        cleanup_in(&dir);
+    }
+}
+
+/// 自分で作った「〜.old」だけを消す。利用者のファイルには触らない。
+/// 消せなかったもの（前のバージョンがまだ動いているなど）は、次の起動時にまた試す。
+fn cleanup_in(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir.join(STAGING));
-    if let Ok(files) = list_files(&dir) {
-        for rel in files {
-            if rel.extension().is_some_and(|e| e == "old") {
-                let _ = std::fs::remove_file(dir.join(rel));
-            }
+    let mut targets = read_old_list(dir);
+    let legacy = LEGACY_FILES.iter().map(PathBuf::from);
+    let licenses = std::fs::read_dir(dir.join("LICENSES"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let base = name.to_string_lossy().strip_suffix(".old")?.to_string();
+            Some(Path::new("LICENSES").join(base))
+        });
+    for rel in legacy.chain(licenses) {
+        if !targets.contains(&rel) {
+            targets.push(rel);
         }
     }
+    let remaining: Vec<PathBuf> = targets
+        .into_iter()
+        .filter(|rel| match std::fs::remove_file(old_name(&dir.join(rel))) {
+            Ok(()) => false,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        })
+        .collect();
+    let _ = write_old_list(dir, &remaining);
 }
 
 /// 更新が効く置き方か（開発中の実行ファイルや、zip から入れていないときは更新しない）
@@ -348,6 +410,39 @@ mod tests {
         assert_eq!(std::fs::read_to_string(app.join("folderdeck.exe.old")).unwrap(), "old");
         assert_eq!(std::fs::read_to_string(app.join("folderdeck-settings.json")).unwrap(), "keep");
         assert_eq!(std::fs::read_to_string(app.join("LICENSES/a.txt")).unwrap(), "lic");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn cleanup_removes_only_own_old_files() {
+        let base = std::env::temp_dir().join(format!("fd-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (app, new) = (base.join("app"), base.join("new"));
+        std::fs::create_dir_all(app.join("LICENSES")).unwrap();
+        std::fs::create_dir_all(app.join("仕事")).unwrap();
+        std::fs::create_dir_all(new.join("tools")).unwrap();
+        std::fs::write(app.join("folderdeck.exe"), "old").unwrap();
+        std::fs::write(app.join("tools.txt"), "x").unwrap();
+        std::fs::create_dir_all(app.join("tools")).unwrap();
+        std::fs::write(app.join("tools/x.bin"), "old").unwrap();
+        std::fs::write(new.join("folderdeck.exe"), "new").unwrap();
+        std::fs::write(new.join("tools/x.bin"), "new").unwrap();
+        // 利用者のファイル（exe と同じ場所や、その下のフォルダにある「.old」）
+        std::fs::write(app.join("見積.xlsx.old"), "user").unwrap();
+        std::fs::write(app.join("仕事/写真.jpg.old"), "user").unwrap();
+        // 0.1.1 までの更新が残したもの（記録なし）
+        std::fs::write(app.join("pdfium.dll.old"), "legacy").unwrap();
+        std::fs::write(app.join("LICENSES/a.txt.old"), "legacy").unwrap();
+
+        install_from(&new, &app).unwrap();
+        assert!(app.join("tools/x.bin.old").exists());
+        cleanup_in(&app);
+        for gone in ["folderdeck.exe.old", "tools/x.bin.old", "pdfium.dll.old", "LICENSES/a.txt.old", OLD_LIST] {
+            assert!(!app.join(gone).exists(), "{gone} が残っている");
+        }
+        assert!(app.join("見積.xlsx.old").exists());
+        assert!(app.join("仕事/写真.jpg.old").exists());
+        assert_eq!(std::fs::read_to_string(app.join("folderdeck.exe")).unwrap(), "new");
         std::fs::remove_dir_all(&base).unwrap();
     }
 
