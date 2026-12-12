@@ -1,0 +1,11 @@
+libheif（HEIC の読み込み）と libde265（HEVC の復号）
+
+この2つは LGPL-3.0 のライブラリで、folderdeck.exe の中に組み込んでいます。
+- libheif : https://github.com/strukturag/libheif
+- libde265: https://github.com/strukturag/libde265
+ライセンス本文は同じフォルダの LGPL-3.0.txt と GPL-3.0.txt です。
+
+folderdeck のソースコードはすべて https://github.com/kajisho5/folderdeck で公開しています。
+LGPL の求めに沿って、別のバージョンの libheif・libde265 と組み合わせて作り直すことができます
+（作り方はリポジトリの README.md と .github/workflows/release.yml を参照）。
+HEVC の書き出し（エンコード）用の部品は入れていません。

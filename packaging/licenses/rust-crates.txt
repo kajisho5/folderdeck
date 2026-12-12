@@ -1,0 +1,5 @@
+folderdeck.exe には、次のような Rust の部品（クレート）が組み込まれています。
+どれも MIT・Apache-2.0 などのライセンスです。全部の一覧とバージョンはリポジトリの Cargo.lock にあります。
+
+eframe / egui（画面）、image（画像の読み書き）、libheif-rs（HEIC）、pdfium-render（PDF）、
+rfd（フォルダ選択の画面）、zip（パワポの書き出し）、serde / serde_json（設定の保存）

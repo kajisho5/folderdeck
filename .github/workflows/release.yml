@@ -1,0 +1,128 @@
+# main に入ったとき、Cargo.toml のバージョンがまだ公開されていなければ、
+# Windows 用の zip（exe ＋ 同梱部品）を作って GitHub のリリースに置く。
+# main 以外のブランチでは、作れるかどうかの確認だけする。
+name: build-and-release
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install libheif
+        run: sudo apt-get update && sudo apt-get install -y libheif-dev
+      - name: Unit tests
+        run: cargo test --lib
+
+  windows:
+    needs: test
+    runs-on: windows-2025
+    env:
+      VCPKG_ROOT: C:\vcpkg
+      VCPKGRS_TRIPLET: x64-windows-static-md
+      PDFIUM_TAG: chromium/8076
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Version
+        id: ver
+        shell: bash
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "released=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "released=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Cache vcpkg packages
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg\archives
+          key: vcpkg-libheif-${{ hashFiles('.github/vcpkg-libheif.txt') }}
+
+      - name: Install libheif (HEVC decoding only, no encoders)
+        shell: pwsh
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: C:\vcpkg\archives
+        run: |
+          New-Item -ItemType Directory -Force C:\vcpkg\archives | Out-Null
+          $spec = (Get-Content .github/vcpkg-libheif.txt -Raw).Trim()
+          Get-Content C:\vcpkg\ports\libheif\vcpkg.json
+          C:\vcpkg\vcpkg.exe install "$spec" --triplet x64-windows-static-md
+          C:\vcpkg\vcpkg.exe list
+          if ((C:\vcpkg\vcpkg.exe list | Out-String) -match "x265") { throw "x265 (GPL) was pulled in" }
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Fetch pdfium and ffmpeg
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p vendor/pdfium vendor/ffmpeg
+          gh release download "$PDFIUM_TAG" -R bblanchon/pdfium-binaries -p "pdfium-win-x64.tgz" -D vendor
+          tar -xzf vendor/pdfium-win-x64.tgz -C vendor/pdfium
+          name=$(gh release view latest -R BtbN/FFmpeg-Builds --json assets -q '.assets[].name' \
+            | grep -E '^ffmpeg-n[0-9.]+-latest-win64-lgpl-[0-9.]+\.zip$' | sort -V | tail -1)
+          echo "ffmpeg: $name"
+          echo "$name" > vendor/ffmpeg-name.txt
+          gh release download latest -R BtbN/FFmpeg-Builds -p "$name" -D vendor
+          unzip -q "vendor/$name" -d vendor/ffmpeg
+
+      - name: Package
+        shell: bash
+        run: |
+          v=${{ steps.ver.outputs.version }}
+          out=dist/folderdeck-v$v
+          mkdir -p "$out/LICENSES"
+          cp target/release/folderdeck.exe "$out/"
+          cp vendor/pdfium/bin/pdfium.dll "$out/"
+          cp "$(find vendor/ffmpeg -name ffmpeg.exe | head -1)" "$out/"
+          cp packaging/README.txt "$out/はじめにお読みください.txt"
+          cp LICENSE "$out/LICENSES/folderdeck-MIT.txt"
+          cp packaging/licenses/* "$out/LICENSES/"
+          cp vendor/pdfium/LICENSE "$out/LICENSES/pdfium-LICENSE.txt"
+          cp "$(find vendor/ffmpeg -name LICENSE.txt | head -1)" "$out/LICENSES/ffmpeg-LICENSE.txt"
+          echo "同梱の ffmpeg: $(cat vendor/ffmpeg-name.txt)（https://github.com/BtbN/FFmpeg-Builds の LGPL ビルド。ソースは https://ffmpeg.org/download.html）" > "$out/LICENSES/ffmpeg-SOURCE.txt"
+          ls -la "$out"
+          cd dist && 7z a -tzip "folderdeck-v$v-windows-x64.zip" "folderdeck-v$v" > /dev/null
+          ls -la
+
+      - name: Smoke test (make a deck from a sample folder)
+        shell: bash
+        run: |
+          v=${{ steps.ver.outputs.version }}
+          cargo build --release --locked --example make
+          cp target/release/examples/make.exe "dist/folderdeck-v$v/"
+          "dist/folderdeck-v$v/make.exe" tests/sample
+          rm "dist/folderdeck-v$v/make.exe"
+          python -m pip install -q python-pptx
+          python tests/check_sample.py tests/sample.pptx
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: folderdeck-windows-x64
+          path: dist/*.zip
+
+      - name: Release
+        if: github.ref == 'refs/heads/main' && steps.ver.outputs.released == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${{ steps.ver.outputs.version }}
+          gh release create "v$v" "dist/folderdeck-v$v-windows-x64.zip" \
+            --title "folderdeck バージョン $v" --notes-file packaging/release-notes.md --target "$GITHUB_SHA"
