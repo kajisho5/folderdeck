@@ -158,23 +158,29 @@ fn build_inner(
     let mut notes = Vec::new();
     let mut done = 0usize;
     let pdf = if analysis.pdf_pages.is_empty() { None } else { Some(PdfRenderer::load()?) };
+    // 区切りスライドは、そのフォルダで1枚目が実際に入ったときに入れる（全部読めなかったフォルダに区切りだけ残さない）
+    let mut pending_section: Option<String> = None;
 
     for entry in &analysis.plan.entries {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
         match entry {
-            Entry::Title(t) | Entry::Section(t) => {
+            Entry::Title(t) => {
                 if !s.title_and_sections {
                     continue;
                 }
-                if matches!(entry, Entry::Title(_)) {
-                    w.add_title_slide(t);
-                } else {
-                    w.add_section_slide(t);
-                }
+                w.add_title_slide(t);
                 done += 1;
                 progress(Progress::Step { done, total, label: t.clone() });
+            }
+            Entry::Section(t) => {
+                if !s.title_and_sections {
+                    continue;
+                }
+                if pending_section.replace(t.clone()).is_some() {
+                    done += 1; // 前の区切りは中身が1枚も入らなかったので入れない
+                }
             }
             Entry::File { path, kind } => {
                 let name = scan::display_name(path);
@@ -196,6 +202,10 @@ fn build_inner(
                                 Quality::Original => convert::encode_png(&img, None)?,
                                 Quality::Light => convert::encode_light(img, None, s.background)?,
                             };
+                            if let Some(sec) = pending_section.take() {
+                                w.add_section_slide(&sec);
+                                done += 1;
+                            }
                             w.add_picture_slide(&prepared, &format!("{name} {}ページ", i + 1)).map_err(io)?;
                             done += 1;
                             progress(Progress::Step { done, total, label: format!("{name}（{}/{pages}ページ）", i + 1) });
@@ -227,11 +237,19 @@ fn build_inner(
                                 plain_poster(s)?
                             }
                         };
+                        if let Some(sec) = pending_section.take() {
+                            w.add_section_slide(&sec);
+                            done += 1;
+                        }
                         w.add_video_slide(path, &poster, &name).map_err(io)?;
                         done += 1;
                     }
                     _ => match convert::prepare(path, *kind, s.quality, s.background) {
                         Ok(img) => {
+                            if let Some(sec) = pending_section.take() {
+                                w.add_section_slide(&sec);
+                                done += 1;
+                            }
                             w.add_picture_slide(&img, &name).map_err(io)?;
                             done += 1;
                         }
@@ -244,6 +262,10 @@ fn build_inner(
                 progress(Progress::Step { done, total, label: relative_label(&analysis.plan.root, path) });
             }
         }
+    }
+    if pending_section.is_some() {
+        done += 1;
+        progress(Progress::Step { done, total, label: String::new() });
     }
     let slides = w.slide_count();
     if slides == 0 {

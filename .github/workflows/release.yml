@@ -58,11 +58,22 @@ jobs:
           VCPKG_DEFAULT_BINARY_CACHE: C:\vcpkg\archives
         run: |
           New-Item -ItemType Directory -Force C:\vcpkg\archives | Out-Null
-          $spec = (Get-Content .github/vcpkg-libheif.txt -Raw).Trim()
-          Get-Content C:\vcpkg\ports\libheif\vcpkg.json
+          # libde265（HEVC の読み込み）を連れてくる機能だけを選ぶ。x265（書き出し・GPL）は入れない
+          $port = Get-Content C:\vcpkg\ports\libheif\vcpkg.json -Raw | ConvertFrom-Json
+          $summary = @()
+          $pick = @()
+          foreach ($f in $port.features.PSObject.Properties) {
+            $deps = @($f.Value.dependencies | ForEach-Object { if ($_ -is [string]) { $_ } else { $_.name } })
+            $summary += "$($f.Name)=[$($deps -join ',')]"
+            if ($deps -contains 'libde265' -and -not ($deps -contains 'x265')) { $pick += $f.Name }
+          }
+          Write-Output "::notice::libheif $($port.version) features: $($summary -join ' ')  picked: $($pick -join ',')"
+          $spec = "libheif[core" + ($(if ($pick.Count) { "," + ($pick -join ",") } else { "" })) + "]"
           C:\vcpkg\vcpkg.exe install "$spec" --triplet x64-windows-static-md
-          C:\vcpkg\vcpkg.exe list
-          if ((C:\vcpkg\vcpkg.exe list | Out-String) -match "x265") { throw "x265 (GPL) was pulled in" }
+          $list = C:\vcpkg\vcpkg.exe list | Out-String
+          Write-Output $list
+          if ($list -match "x265") { throw "x265 (GPL) was pulled in" }
+          if ($list -notmatch "libde265") { Write-Output "::error::libde265 is not installed: $spec"; throw "no HEVC decoder" }
 
       - name: Build
         run: cargo build --release --locked
